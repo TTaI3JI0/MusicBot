@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
     "playwright>=1.66.0",
+    "redis>=8.2.1",
 ]
 
 [dependency-groups]
