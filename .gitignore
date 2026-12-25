@@ -1,1 +1,7 @@
-.idea
+.idea/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+sessions/
+src/sessions/
