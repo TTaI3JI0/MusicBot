@@ -156,6 +156,59 @@ class AuthManager:
 
         return tracks
 
+    def choose_track(self, tracks: list[tuple[str, str]]) -> int | None:
+        if not tracks:
+            print("Треки не найдены")
+            return None
+
+        print("\nНайденные треки:")
+
+        for index, (title, artist) in enumerate(tracks, start=1):
+            print(f"{index}. {title} — {artist}")
+
+        try:
+            choice = int(input("\nВведите номер трека: "))
+        except ValueError:
+            print("Введите число")
+            return None
+
+        if not 1 <= choice <= len(tracks):
+            print("Такого номера нет")
+            return None
+
+        return choice - 1
+
+    def play_track(self, index: int) -> bool:
+        track_links = self.page.locator('a[href*="/track/"]')
+        track = track_links.nth(index)
+
+        try:
+            track.wait_for(state="visible", timeout=TIMEOUT)
+
+            # Находим карточку выбранного трека
+            card = track.locator(
+                "xpath=ancestor::div[contains(@class, 'HorizontalCardContainer')][1]"
+            )
+
+            # Наводим курсор на карточку
+            card.hover()
+
+            # Находим кнопку воспроизведения
+            play_button = card.get_by_role(
+                "button",
+                name="Воспроизведение"
+            )
+
+            play_button.wait_for(state="visible", timeout=TIMEOUT)
+            play_button.click()
+
+            print("Воспроизведение запущено")
+            return True
+
+        except TimeoutError:
+            print("Не удалось запустить воспроизведение")
+            return False
+
     def search_track(self, query: str) -> list[tuple[str, str]]:
         retry(self.close_advertisement)
 
@@ -169,4 +222,13 @@ class AuthManager:
         if not retry(self.open_tracks_tab):
             return []
 
-        return self.get_tracks()
+        tracks = self.get_tracks()
+
+        index = self.choose_track(tracks)
+
+        if index is None:
+            return tracks
+
+        self.play_track(index)
+
+        return tracks
