@@ -84,7 +84,7 @@ class AuthManager:
         password_form.click()
         self.page.keyboard.type(password)
 
-    def login(self) -> None:
+    def login(self) -> bool:
         self.page.goto("https://music.yandex.ru/")
         retry(self.close_advertisement)
 
@@ -93,21 +93,80 @@ class AuthManager:
             "passport.yandex.ru" not in self.page.url
             and not retry(self.click_login_and_listen)
         ):
-            return
+            return False
 
         phone_number = input("Введите номер телефона: ")
         if not retry(self.fill_phone, phone_number):
-            return
+            return False
         if not retry(self.submit_login):
-            return
+            return False
 
         push_code = input("Ваш пуш: ")
         if not retry(self.fill_push_code, push_code):
-            return
+            return False
         if not retry(self.choose_account):
-            return
+            return False
 
         password = input("Ваш пароль: ")
         if not retry(self.fill_password, password):
-            return
-        retry(self.submit_login)
+            return False
+        return retry(self.submit_login)
+
+    def open_search(self) -> None:
+        search_link = self.page.locator('a[href="/search"]').first
+        search_link.wait_for(state="visible", timeout=TIMEOUT)
+        search_link.click()
+
+    def enter_search_query(self, query: str) -> None:
+        search_input = self.page.locator('input[type="search"]')
+        search_input.wait_for(state="visible", timeout=TIMEOUT)
+        search_input.fill(query)
+        search_input.press("Enter")
+
+    def open_tracks_tab(self) -> None:
+        tracks_tab = self.page.get_by_role("tab", name="Треки")
+        tracks_tab.wait_for(state="visible", timeout=TIMEOUT)
+        tracks_tab.click()
+        self.page.locator('a[href*="/track/"]').first.wait_for(
+            state="visible",
+            timeout=TIMEOUT,
+        )
+        self.page.wait_for_timeout(500)
+
+    def get_tracks(self) -> list[tuple[str, str]]:
+        tracks = []
+        track_links = self.page.locator('a[href*="/track/"]')
+
+        for i in range(track_links.count()):
+            link = track_links.nth(i)
+            title = link.inner_text().strip()
+
+            card = link.locator(
+                "xpath=ancestor::div[contains(@class, 'HorizontalCardContainer')][1]"
+            )
+            artist_links = card.locator('a[href^="/artist/"]')
+            artists = [
+                artist.strip()
+                for artist in artist_links.all_inner_texts()
+                if artist.strip()
+            ]
+            artist = ", ".join(artists)
+
+            tracks.append((title, artist))
+
+        return tracks
+
+    def search_track(self, query: str) -> list[tuple[str, str]]:
+        retry(self.close_advertisement)
+
+        if not retry(self.open_search):
+            return []
+        if not retry(self.enter_search_query, query):
+            return []
+
+        retry(self.close_advertisement)
+
+        if not retry(self.open_tracks_tab):
+            return []
+
+        return self.get_tracks()

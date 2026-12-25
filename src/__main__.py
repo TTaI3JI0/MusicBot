@@ -25,7 +25,18 @@ def main() -> None:
                 print("Пользователь уже авторизован")
             else:
                 print("Требуется авторизация")
-                auth.login()
+                if not auth.login():
+                    return
+
+            query = input("Введите название трека: ")
+            tracks = auth.search_track(query)
+
+            if not tracks:
+                print("Треки не найдены")
+            else:
+                print("Список треков:")
+                for number, (title, artist) in enumerate(tracks, start=1):
+                    print(f"{number}. {artist} — {title}")
 
             input("Enter для закрытия...")
         finally:
