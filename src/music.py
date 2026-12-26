@@ -95,6 +95,7 @@ class Track:
 class MusicPlayer:
     def __init__(self, page: Page) -> None:
         self.page = page
+        self.repeat_one = False
         self.tracks: list[Track] = []
         self.current: Track | None = None
         self.paused = False
@@ -295,6 +296,39 @@ class MusicPlayer:
             action.click(timeout=TIMEOUT)
             expected.wait_for(state="visible", timeout=TIMEOUT)
         self.paused = paused
+
+    def set_repeat_one(self, enabled: bool) -> None:
+        """Включает или выключает повтор текущего трека."""
+        dismiss_promos(self.page)
+        panel = self._controls()
+
+        repeat_button = self.page.locator(
+            'button[aria-label*="Повтор"]'
+        ).filter(visible=True).first
+
+        repeat_button.wait_for(state="visible", timeout=TIMEOUT)
+
+        for _ in range(3):
+            mode = repeat_button.get_attribute("aria-label")
+
+            if enabled and mode == "Повтор трека":
+                self.repeat_one = True
+                return
+
+            if not enabled and mode == "Повтор":
+                self.repeat_one = False
+                return
+
+            repeat_button.click(timeout=TIMEOUT)
+            self.page.wait_for_timeout(500)
+
+        mode = repeat_button.get_attribute("aria-label")
+
+        if enabled and mode != "Повтор трека":
+            raise MusicError("Не удалось включить повтор одного трека.")
+
+        if not enabled and mode != "Повтор":
+            raise MusicError("Не удалось выключить повтор.")
 
     @staticmethod
     def _rewind_slider(timeline: Locator) -> bool:

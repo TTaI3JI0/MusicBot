@@ -260,15 +260,26 @@ def access_menu(error: AccessError) -> dict:
     return LOGIN_MENU if isinstance(error, LoginRequired) else STATUS_MENU
 
 
-def playback_menu(paused: bool) -> dict:
+def playback_menu(paused: bool, repeat_one: bool = False) -> dict:
     toggle = (
-        {"text": "▶ Продолжить", "callback_data": "resume"}
+        {"text": "▶️ Продолжить", "callback_data": "resume"}
         if paused
-        else {"text": "⏸ Пауза", "callback_data": "pause"}
+        else {"text": "⏸️ Пауза", "callback_data": "pause"}
     )
+
+    repeat = (
+        {"text": "🔁 Выключить повтор", "callback_data": "repeat_off"}
+        if repeat_one
+        else {"text": "🔁 Включить повтор", "callback_data": "repeat_on"}
+    )
+
     return {
-        "inline_keyboard": [[toggle, {"text": "↺ Заново", "callback_data": "restart"}]]
+        "inline_keyboard": [
+            [toggle, {"text": "↺ Заново", "callback_data": "restart"}],
+            [repeat],
+        ]
     }
+
 
 
 def handle_playback(screen: ChatScreen, player: MusicPlayer, action: str) -> None:
@@ -280,8 +291,14 @@ def handle_playback(screen: ChatScreen, player: MusicPlayer, action: str) -> Non
         if action == "restart":
             screen.show("Перематываю к началу…")
             player.restart()
+
+        elif action in ("repeat_on", "repeat_off"):
+            enabled = action == "repeat_on"
+            player.set_repeat_one(enabled)
+
         else:
             player.set_paused(action == "pause")
+
         status = "На паузе" if player.paused else "Сейчас играет в браузере"
         result = f"{status}: {str(track)[:1900]}"
     except AccessError as exc:
@@ -292,14 +309,24 @@ def handle_playback(screen: ChatScreen, player: MusicPlayer, action: str) -> Non
         result = str(exc)
     except BrowserError:
         result = "Плеер не подтвердил действие. Проверьте окно Яндекс Музыки."
-    menu = playback_menu(player.paused) if player.current else None
+    menu = playback_menu(
+        player.paused,
+        getattr(player, "repeat_one", False)
+    ) if player.current else None
+
     screen.show(f"{result}\n\n{PROMPT}", menu)
 
 
 def handle_track(
     screen: ChatScreen, player: MusicPlayer, text: str, *, button: bool
 ) -> None:
-    if button and text in ("pause", "resume", "restart"):
+    if button and text in (
+            "pause",
+            "resume",
+            "restart",
+            "repeat_on",
+            "repeat_off",
+    ):
         handle_playback(screen, player, text)
         return
     if button and text.startswith("page:"):
@@ -335,7 +362,11 @@ def handle_track(
             if player.play_track(index):
                 result = f"Сейчас играет в браузере: {str(selected)[:1900]}"
                 player.tracks.clear()
-                screen.show(f"{result}\n\n{PROMPT}", playback_menu(False))
+                screen.show(
+                    f"{result}\n\n{PROMPT}",
+                    playback_menu(player.paused, player.repeat_one)
+                )
+
                 return
             else:
                 result = "Не удалось подтвердить воспроизведение трека."
