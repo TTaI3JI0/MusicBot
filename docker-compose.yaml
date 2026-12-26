@@ -1,0 +1,16 @@
+services:
+  musicbot:
+    build: .
+    container_name: musicbot
+    env_file:
+      - .env
+    restart: unless-stopped
+    volumes:
+      - ./src/sessions/test_user:/app/src/sessions/test_user
+      - /mnt/wslg:/mnt/wslg
+      - /mnt/wslg/.X11-unix:/tmp/.X11-unix
+    environment:
+      DISPLAY: :0
+      WAYLAND_DISPLAY: wayland-0
+      XDG_RUNTIME_DIR: /mnt/wslg/runtime-dir
+      PULSE_SERVER: unix:/mnt/wslg/PulseServer
