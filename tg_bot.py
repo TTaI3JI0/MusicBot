@@ -1,342 +1,518 @@
-"""
-Учебный Telegram-бот с регистрацией.
-Запуск: py tg_bot.py
-Сценарий:
-1. Нажать «Начать».
-2. Ввести российский мобильный номер.
-3. Ввести демонстрационный шестизначный код (он показывается в чате).
-4. Придумать пароль без требований к сложности.
-5. Номер и хеш пароля сохраняются в users.sqlite3.
-"""
+"""Telegram-интерфейс MusicBot. Запуск: py -m src с BOT_TOKEN в окружении."""
 
-import hashlib
 import json
 import os
 import re
-import secrets
-import sqlite3
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from http.client import HTTPException
 
-TOKEN = ""
-DB_PATH = Path(__file__).with_name("users.sqlite3")
-sessions = {}
+from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import TimeoutError as BrowserTimeout
+
+from src.auth import AuthManager
+from src.music import (
+    MUSIC_URL,
+    AccessError,
+    LoginRequired,
+    MusicError,
+    MusicPlayer,
+    Track,
+)
+
+TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+PROMPT = "Напишите название трека."
+HELP = (
+    "Отправьте название и нажмите на нужный трек. "
+    "Звук идёт в браузере на компьютере с ботом.\n"
+    "«Пауза» сменится на «Продолжить». «Заново» включит тот же трек с начала.\n"
+    "/cancel — отменить выбор\n/status — проверить вход\n/close — остановить бота"
+)
 
 
-def api(method, **params):
+class TelegramError(RuntimeError):
+    """Ошибка без токена и содержимого сообщения."""
+
+
+def validate_config() -> int | None:
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", TOKEN):
+        raise SystemExit("Не задан корректный BOT_TOKEN в переменной окружения.")
+    owner = (os.getenv("OWNER_ID") or "").strip()
+    if owner and not re.fullmatch(r"[1-9][0-9]{0,18}", owner):
+        raise SystemExit("В OWNER_ID нужен числовой ID личного чата.")
+    return int(owner) if owner else None
+
+
+def api(method: str, **params):
     request = urllib.request.Request(
         f"https://api.telegram.org/bot{TOKEN}/{method}",
         data=json.dumps(params).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=40) as response:
+        with urllib.request.urlopen(request, timeout=35) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
-        details = error.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {error.code}: {details}") from error
+        try:
+            details = error.read()
+        except OSError, AttributeError, KeyError, ValueError:
+            details = b""
+        error.close()
 
-    if not result.get("ok"):
-        raise RuntimeError(result.get("description", "Ошибка Telegram API"))
+        if method == "editMessageText" and b"message is not modified" in details:
+            return True
+        if error.code == 401:
+            raise SystemExit("Telegram отклонил BOT_TOKEN.") from None
+        if error.code == 409 and method == "getUpdates":
+            raise SystemExit("Уже запущена другая копия бота.") from None
+        raise TelegramError(f"Telegram API HTTP {error.code}") from None
+    except OSError, ValueError, HTTPException:
+        raise TelegramError("Нет ответа от Telegram.") from None
+    if not isinstance(result, dict) or not result.get("ok") or "result" not in result:
+        raise TelegramError("Ошибка Telegram API.")
     return result["result"]
 
 
-def keyboard(button_text, callback_data):
-    return {
-        "inline_keyboard": [
-            [{"text": button_text, "callback_data": callback_data}]
-        ]
-    }
+LOGIN_MENU = {
+    "inline_keyboard": [
+        [
+            {"text": "🔑 Войти", "callback_data": "/login"},
+            {"text": "✅ Проверить вход", "callback_data": "/status"},
+        ],
+    ]
+}
+STATUS_MENU = {
+    "inline_keyboard": [[{"text": "Проверить вход", "callback_data": "/status"}]]
+}
+PAGE_SIZE = 8
+CANCEL = {"inline_keyboard": [[{"text": "✖ Отмена", "callback_data": "/cancel"}]]}
 
 
-def show_screen(chat_id, text, markup=None, message_id=None):
-    if message_id is not None:
-        try:
-            api(
-                "editMessageText",
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-                reply_markup=markup or {"inline_keyboard": []},
-            )
-            return message_id
-        except Exception:
-            try:
-                api(
-                    "editMessageReplyMarkup",
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    reply_markup=markup or {"inline_keyboard": []},
-                )
-                return message_id
-            except Exception:
-                pass
-
-    sent = api("sendMessage", chat_id=chat_id, text=text, reply_markup=markup)
-    return sent["message_id"]
+CODE_MENU = {
+    "inline_keyboard": [
+        [{"text": "🔁 Отправить код повторно", "callback_data": "/resend"}],
+        *CANCEL["inline_keyboard"],
+    ]
+}
 
 
-def answer_callback(callback_id):
+class Cancelled(Exception):
+    """Пользователь прервал вход."""
+
+    def __init__(self, command: str):
+        super().__init__(command)
+        self.command = command
+
+
+def send(chat_id: int, text: str, markup: dict | None = None):
+    if markup:
+        return api("sendMessage", chat_id=chat_id, text=text, reply_markup=markup)
+    return api("sendMessage", chat_id=chat_id, text=text)
+
+
+def try_api(method: str, **params) -> bool:
+    """Для необязательных действий: ошибка не должна останавливать бота."""
     try:
-        api("answerCallbackQuery", callback_query_id=callback_id)
-    except Exception:
-        pass
+        api(method, **params)
+        return True
+    except TelegramError as error:
+        print(f"{method}: {error}")
+        return False
 
 
-def init_db(db):
-    db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            uid INTEGER PRIMARY KEY,
-            phone TEXT UNIQUE NOT NULL,
-            salt BLOB NOT NULL,
-            password_hash BLOB NOT NULL
-        )
-        """
-    )
-    db.commit()
-
-
-def normalize_phone(value):
-    phone = re.sub(r"[\s()\-]", "", value.strip())
-
-    if phone.startswith("+7"):
-        phone = phone[2:]
-    elif phone.startswith("8") and len(phone) == 11:
-        phone = phone[1:]
-    elif phone.startswith("7") and len(phone) == 11:
-        phone = phone[1:]
-
-    return phone if re.fullmatch(r"9\d{9}", phone) else None
-
-
-def start_registration(uid, message_id=None):
-    sessions[uid] = {
-        "step": "phone",
-        "until": time.monotonic() + 600,
-        "message_id": message_id,
-    }
-    return (
-        "Начинаем!\n\n"
-        "Введи российский мобильный номер.\n"
-        "Например: 9123456789 или +7 912 345-67-89",
-        keyboard("Отменить", "cancel"),
-    )
-
-
-def update_session_screen(uid, text, markup=None):
-    session = sessions.get(uid)
-    message_id = session.get("message_id") if session else None
-    new_id = show_screen(uid, text, markup, message_id)
-    if session is not None:
-        session["message_id"] = new_id
-
-
-def register(db, uid, msg):
-    now = time.monotonic()
-    session = sessions.get(uid)
-
-    if not session:
-        return "Нажми «Начать», чтобы пройти авторизацию.", keyboard("Начать", "start")
-
-    if now >= session["until"]:
-        sessions.pop(uid, None)
-        return "Время вышло. Нажми «Начать» и попробуй ещё раз.", keyboard("Начать", "start")
-
-    if session["step"] == "phone":
-        phone = normalize_phone(msg)
-        if phone is None:
-            return (
-                "Неверный формат номера.\n"
-                "Введи российский мобильный номер: 10 цифр, первая — 9.",
-                keyboard("Отменить", "cancel"),
-            )
-
-        code = f"{secrets.randbelow(1_000_000):06d}"
-        session.update({
-            "step": "code",
-            "phone": phone,
-            "code": code,
-            "attempts_left": 3,
-            "until": now + 180,
-        })
-        return (
-            f"Номер принят.\n\nДемонстрационный код: {code}\n\nВведи эти 6 цифр.",
-            keyboard("Отменить", "cancel"),
-        )
-
-    if session["step"] == "code":
-        if not re.fullmatch(r"\d{6}", msg):
-            return "Код должен состоять ровно из 6 цифр. Попробуй ещё раз.", keyboard("Отменить", "cancel")
-
-        if msg != session["code"]:
-            session["attempts_left"] -= 1
-            if session["attempts_left"] <= 0:
-                sessions.pop(uid, None)
-                return "Попытки закончились. Нажми «Начать», чтобы повторить.", keyboard("Начать", "start")
-            return f"Неверный код. Осталось попыток: {session['attempts_left']}.", keyboard("Отменить", "cancel")
-
-        session.pop("code", None)
-        session.update({"step": "password", "until": now + 300})
-        return "Код принят!\n\nТеперь введи пароль и отправь его сообщением.", keyboard("Отменить", "cancel")
-
-    if session["step"] == "password":
-        if not msg.strip():
-            return "Пароль не может быть пустым. Введи пароль ещё раз.", keyboard("Отменить", "cancel")
-
-        salt = secrets.token_bytes(16)
-        password_hash = hashlib.pbkdf2_hmac(
-            "sha256", msg.encode("utf-8"), salt, 600_000
-        )
-
-        with db:
-            db.execute(
-                """
-                INSERT INTO users (uid, phone, salt, password_hash)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(uid) DO UPDATE SET
-                    phone = excluded.phone,
-                    salt = excluded.salt,
-                    password_hash = excluded.password_hash
-                """,
-                (uid, session["phone"], salt, password_hash),
-            )
-
-        sessions.pop(uid, None)
-        return (
-            "Готово! Данные сохранены.\n\n"
-            "Чтобы пройти регистрацию ещё раз, нажми кнопку ниже.",
-            keyboard("Начать заново", "restart"),
-        )
-
-    return "Нажми «Начать», чтобы пройти авторизацию.", keyboard("Начать", "start")
-
-
-def delete_user_message(uid, message_id):
-    try:
-        api("deleteMessage", chat_id=uid, message_id=message_id)
-    except Exception:
-        pass
-
-
-def handle_message(db, message):
-    if message["chat"]["type"] != "private":
-        return
-
-    uid = message["chat"]["id"]
-    msg = message.get("text", "")
-    if not msg:
-        return
-
-    if msg.startswith("/start"):
-        old = sessions.get(uid)
-        message_id = old.get("message_id") if old else None
-        text, markup = start_registration(uid, message_id)
-        update_session_screen(uid, text, markup)
-        return
-
-    if msg == "/cancel":
-        session = sessions.pop(uid, None)
-        message_id = session.get("message_id") if session else None
-        show_screen(uid, "Авторизация отменена. Нажми «Начать», если захочешь повторить.", keyboard("Начать", "start"), message_id)
-        return
-
-    reply, markup = register(db, uid, msg)
-    delete_user_message(uid, message["message_id"])
-
-    session = sessions.get(uid)
-    message_id = session.get("message_id") if session else None
-    new_id = show_screen(uid, reply, markup, message_id)
-    if session is not None:
-        session["message_id"] = new_id
-
-
-def handle_callback(db, callback):
-    answer_callback(callback["id"])
-    message = callback.get("message")
-    if not message or message["chat"]["type"] != "private":
-        return
-
-    uid = message["chat"]["id"]
-    message_id = message["message_id"]
-    action = callback.get("data", "")
-
-    if action in ("start", "restart"):
-        text, markup = start_registration(uid, message_id)
-        update_session_screen(uid, text, markup)
-    elif action == "cancel":
-        sessions.pop(uid, None)
-        show_screen(
-            uid,
-            "Авторизация отменена. Нажми «Начать», если захочешь повторить.",
-            keyboard("Начать", "start"),
-            message_id,
-        )
-
-
-def main():
-    global TOKEN
-    TOKEN = (os.getenv("BOT_TOKEN") or input("Токен от @BotFather: ")).strip()
-
-    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", TOKEN):
-        raise SystemExit("Неверный формат токена.")
-
-    db = sqlite3.connect(DB_PATH)
-    init_db(db)
-
-    api("deleteWebhook", drop_pending_updates=False)
+def read_events():
+    """Сообщения и нажатия кнопок из личных чатов по одному."""
     offset = 0
-    print("Бот запущен. Для остановки нажми Ctrl+C.")
+    while True:
+        try:
+            updates = api(
+                "getUpdates",
+                offset=offset,
+                timeout=20,
+                allowed_updates=["message", "callback_query"],
+            )
+        except TelegramError as error:
+            print(f"Нет связи с Telegram, повтор через 3 секунды: {error}")
+            time.sleep(3)
+            continue
+        for update in updates:
+            offset = update["update_id"] + 1
+            query = update.get("callback_query")
+            if query:
+                try_api("answerCallbackQuery", callback_query_id=query["id"])
+                message = query.get("message", {})
+                text = query.get("data", "")
+            else:
+                message = update.get("message", {})
+                text = message.get("text") or ""
+            chat = message.get("chat", {})
+            if chat.get("type") != "private" or not text:
+                continue
+            yield {
+                "chat_id": chat["id"],
+                "text": text,
+                "message_id": None if query else message.get("message_id"),
+                "button_message_id": message.get("message_id") if query else None,
+                "offset": offset,
+            }
+
+
+class ChatScreen:
+    """Всё общение идёт через одно сообщение, которое редактируется."""
+
+    def __init__(self, chat_id: int):
+        self.chat_id = chat_id
+        self.message_id: int | None = None
+        self.markup: dict | None = None
+        self.actions: set[str] = set()
+        self.warning = ""
+
+    @property
+    def active_id(self) -> int | None:
+        return self.message_id if self.actions else None
+
+    def accepts(self, event: dict) -> bool:
+        if event["chat_id"] != self.chat_id:
+            return False
+        if event["message_id"] is not None:
+            return True
+        return (
+            self.active_id is not None
+            and event.get("button_message_id") == self.active_id
+            and event["text"] in self.actions
+        )
+
+    def delete(self, message_id: int) -> None:
+        """Убирает сообщение пользователя, чтобы экран бота оставался внизу."""
+        if not try_api("deleteMessage", chat_id=self.chat_id, message_id=message_id):
+            self.warning = "Не смог удалить ваше сообщение, удалите его сами.\n\n"
+
+    def clear(self) -> None:
+        if self.actions:
+            try_api(
+                "editMessageReplyMarkup",
+                chat_id=self.chat_id,
+                message_id=self.message_id,
+                reply_markup={"inline_keyboard": []},
+            )
+        self.actions.clear()
+        self.markup = None
+
+    def show(self, text: str, markup: dict | None = None) -> None:
+        text, self.warning = self.warning + text, ""
+        old = self.message_id
+        if old is None or not try_api(
+            "editMessageText",
+            chat_id=self.chat_id,
+            message_id=old,
+            text=text,
+            reply_markup=markup or {"inline_keyboard": []},
+        ):
+            self.message_id = send(self.chat_id, text, markup)["message_id"]
+            if old is not None:
+                try_api("deleteMessage", chat_id=self.chat_id, message_id=old)
+        self.markup = markup
+        rows = (markup or {}).get("inline_keyboard", [])
+        self.actions = {button["callback_data"] for row in rows for button in row}
+
+    def show_notice(self, text: str, markup: dict) -> None:
+        """Ошибка при отправке уведомления не должна прерывать работу бота."""
+        try:
+            self.show(text, markup)
+        except TelegramError as exc:
+            print(f"Не удалось обновить чат: {exc}")
+
+
+def _short(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def track_page(tracks: list[Track], page: int) -> tuple[str, dict]:
+    """На кнопке видны и исполнитель, и название. В данных только номер."""
+    pages = (len(tracks) + PAGE_SIZE - 1) // PAGE_SIZE
+    if not 0 <= page < pages:
+        raise ValueError("Такой страницы нет.")
+    start = page * PAGE_SIZE
+    rows = []
+    for number, track in enumerate(tracks[start : start + PAGE_SIZE], start + 1):
+        prefix = f"{number}. "
+        artist = _short(track.artist, 23)
+        label = f"{artist} — {track.title}" if artist else track.title
+        rows.append(
+            [{"text": _short(prefix + label, 60), "callback_data": f"play:{number}"}]
+        )
+    navigation = []
+    if page > 0:
+        navigation.append({"text": "← Назад", "callback_data": f"page:{page - 1}"})
+    if page + 1 < pages:
+        navigation.append({"text": "Вперёд →", "callback_data": f"page:{page + 1}"})
+    if navigation:
+        rows.append(navigation)
+    rows.extend(CANCEL["inline_keyboard"])
+    title = "Выберите трек"
+    if pages > 1:
+        title += f" · стр. {page + 1} из {pages}"
+    return title, {"inline_keyboard": rows}
+
+
+def access_menu(error: AccessError) -> dict:
+    return LOGIN_MENU if isinstance(error, LoginRequired) else STATUS_MENU
+
+
+def playback_menu(paused: bool) -> dict:
+    toggle = (
+        {"text": "▶ Продолжить", "callback_data": "resume"}
+        if paused
+        else {"text": "⏸ Пауза", "callback_data": "pause"}
+    )
+    return {
+        "inline_keyboard": [[toggle, {"text": "↺ Заново", "callback_data": "restart"}]]
+    }
+
+
+def handle_playback(screen: ChatScreen, player: MusicPlayer, action: str) -> None:
+    track = player.current
+    if track is None:
+        screen.show(PROMPT)
+        return
+    try:
+        if action == "restart":
+            screen.show("Перематываю к началу…")
+            player.restart()
+        else:
+            player.set_paused(action == "pause")
+        status = "На паузе" if player.paused else "Сейчас играет в браузере"
+        result = f"{status}: {str(track)[:1900]}"
+    except AccessError as exc:
+        player.current = None
+        screen.show(str(exc), access_menu(exc))
+        raise
+    except MusicError as exc:
+        result = str(exc)
+    except BrowserError:
+        result = "Плеер не подтвердил действие. Проверьте окно Яндекс Музыки."
+    menu = playback_menu(player.paused) if player.current else None
+    screen.show(f"{result}\n\n{PROMPT}", menu)
+
+
+def handle_track(
+    screen: ChatScreen, player: MusicPlayer, text: str, *, button: bool
+) -> None:
+    if button and text in ("pause", "resume", "restart"):
+        handle_playback(screen, player, text)
+        return
+    if button and text.startswith("page:"):
+        page = int(text.removeprefix("page:"))
+        screen.show(*track_page(player.tracks, page))
+        return
+    if not text:
+        return
+
+    index = None
+    if button:
+        if not text.startswith("play:"):
+            return
+        text = text.removeprefix("play:")
+
+
+    if player.tracks and (button or text.isdecimal()):
+        try:
+            index = player.choose_track(text)
+        except ValueError as invalid:
+            title = (screen.markup and "Выберите трек") or PROMPT
+            screen.show(f"{invalid}\n\n{title}", screen.markup)
+            return
+    if index is None:
+        player.tracks.clear()
+        screen.show("Ищу треки…")
+    else:
+        screen.show("Запускаю трек…")
 
     try:
+        if index is not None:
+            selected = player.tracks[index]
+            if player.play_track(index):
+                result = f"Сейчас играет в браузере: {str(selected)[:1900]}"
+                player.tracks.clear()
+                screen.show(f"{result}\n\n{PROMPT}", playback_menu(False))
+                return
+            else:
+                result = "Не удалось подтвердить воспроизведение трека."
+                player.current = None
+            player.tracks.clear()
+        else:
+            tracks = player.search_track(text)
+            if tracks:
+                screen.show(*track_page(tracks, 0))
+                return
+            result = "Треки не найдены."
+    except AccessError as exc:
+        player.tracks.clear()
+        player.current = None
+        screen.show(str(exc), access_menu(exc))
+        raise
+    except (MusicError, BrowserError) as exc:
+        player.tracks.clear()
+        result = (
+            str(exc) if isinstance(exc, MusicError) else "Яндекс Музыка не отвечает."
+        )
+    menu = playback_menu(player.paused) if player.current else None
+    screen.show(f"{result}\n\n{PROMPT}", menu)
+
+
+def main(auth: AuthManager) -> None:
+    owner_chat_id = validate_config()
+    screen = ChatScreen(owner_chat_id) if owner_chat_id is not None else None
+    player = MusicPlayer(auth.page)
+    authenticated = False
+    try:
+        api("deleteWebhook", drop_pending_updates=False)
+    except TelegramError as exc:
+        raise SystemExit(str(exc)) from None
+    print("Telegram-бот запущен.")
+    events = read_events()
+    notified: set[int] = set()
+
+    def notify_once(chat_id: int, text: str) -> None:
+        if chat_id not in notified and try_api(
+            "sendMessage", chat_id=chat_id, text=text
+        ):
+            notified.add(chat_id)
+
+    def stop(chat_id: int, offset: int) -> None:
+        assert screen is not None
+        screen.show_notice("Останавливаю MusicBot и закрываю браузер.", {})
+        # Подтверждаем команду, чтобы она не пришла снова после перезапуска.
+        try_api("getUpdates", offset=offset, timeout=0)
+
+    def ask(prompt: str, resend=None) -> str:
+        assert screen is not None
+        owner_chat_id = screen.chat_id
+        markup = CODE_MENU if resend else CANCEL
+        screen.show(prompt, markup)
         while True:
-            try:
-                updates = api(
-                    "getUpdates",
-                    offset=offset,
-                    timeout=25,
-                    allowed_updates=["message", "callback_query"],
+            event = next(events)
+            if event["chat_id"] != owner_chat_id:
+                notify_once(event["chat_id"], "Этот экземпляр MusicBot занят.")
+                continue
+            if not screen.accepts(event):
+                continue
+            text = event["text"]
+            if event["message_id"] is not None:
+
+                screen.delete(event["message_id"])
+            if text in ("/cancel", "/start"):
+                raise Cancelled(text)
+            if text == "/close":
+                stop(owner_chat_id, event["offset"])
+                raise Cancelled(text)
+            if text == "/resend" and resend:
+                if resend():
+                    reply = "Запросил код повторно. Введите новый код."
+                else:
+                    reply = (
+                        "Сейчас Яндекс не даёт отправить код повторно. "
+                        "Подождите немного и нажмите ещё раз или введите код."
+                    )
+                screen.show(reply, markup)
+                continue
+            if event["message_id"] is None or text in (
+                "/login",
+                "/help",
+                "/status",
+                "/resend",
+            ):
+                continue
+            screen.show("Проверяю…")
+            return text
+
+    for event in events:
+        chat_id, text = event["chat_id"], event["text"].strip()
+        button = event["message_id"] is None
+        if screen is None:
+            if button:
+                continue
+            if text not in ("/start", "/help", "/login", "/status"):
+                notify_once(chat_id, "Отправьте /start, чтобы начать.")
+                continue
+            screen = ChatScreen(chat_id)
+        if screen.chat_id != chat_id:
+            notify_once(
+                chat_id, "Этот экземпляр MusicBot уже используется другим чатом."
+            )
+            continue
+        if not screen.accepts(event):
+            continue
+
+        try:
+            if not button:
+                screen.delete(event["message_id"])
+            if text == "/help" and authenticated:
+                menu = playback_menu(player.paused) if player.current else None
+                screen.show(f"{HELP}\n\n{PROMPT}", menu)
+            elif text in ("/start", "/help", "/status", "/login"):
+                authenticated = False
+                screen.show("Проверяю вход…")
+                player.tracks.clear()
+                note = ""
+                if text == "/help":
+                    note = HELP + "\n\n"
+                authenticated = auth.is_authenticated()
+                # Проверка входа перезагружает страницу, музыка останавливается.
+                player.current = None
+                if text == "/login" and not authenticated:
+                    if not auth.login(ask):
+                        raise MusicError("Не удалось войти. Попробуйте ещё раз.")
+                    # Даём Яндексу завершить вход до перехода на другую страницу.
+                    try:
+                        auth.page.wait_for_url(MUSIC_URL + "**", timeout=30_000)
+                    except BrowserTimeout:
+                        raise MusicError("Яндекс не подтвердил авторизацию.") from None
+                    authenticated = auth.is_authenticated()
+                    if not authenticated:
+                        raise MusicError("Яндекс не подтвердил авторизацию.")
+                if authenticated:
+                    menu = playback_menu(player.paused) if player.current else None
+                    screen.show(f"{note}Вы вошли в Яндекс Музыку.\n\n{PROMPT}", menu)
+                else:
+                    player.current = None
+                    screen.show(f"{note}Вход не выполнен. Нажмите «Войти».", LOGIN_MENU)
+            elif text == "/close":
+                stop(chat_id, event["offset"])
+                return
+            elif text == "/cancel" and authenticated:
+                player.tracks.clear()
+                menu = playback_menu(player.paused) if player.current else None
+                screen.show(PROMPT, menu)
+            elif text.startswith("/"):
+                screen.show(
+                    "Неизвестная команда. Список команд — /help.", screen.markup
                 )
-                for update in updates:
-                    offset = update["update_id"] + 1
-                    if "message" in update:
-                        handle_message(db, update["message"])
-                    elif "callback_query" in update:
-                        handle_callback(db, update["callback_query"])
-
-                now = time.monotonic()
-                for uid in list(sessions):
-                    if sessions[uid]["until"] <= now:
-                        session = sessions.pop(uid)
-                        mid = session.get("message_id")
-                        if mid:
-                            show_screen(
-                                uid,
-                                "Время регистрации истекло. Нажми «Начать», чтобы повторить.",
-                                keyboard("Начать", "start"),
-                                mid,
-                            )
-
-            except urllib.error.HTTPError as error:
-                details = error.read().decode("utf-8", errors="replace")
-                print(f"Ошибка Telegram API: HTTP {error.code}: {details}")
-                if error.code in (401, 409):
-                    raise SystemExit("Проверь токен и убедись, что запущена только одна копия бота.")
-                time.sleep(5)
-            except RuntimeError as error:
-                print(f"Ошибка Telegram API: {error}")
-                time.sleep(5)
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
-                print(f"Ошибка соединения: {error}")
-                time.sleep(5)
-
-    except KeyboardInterrupt:
-        print("\nБот остановлен.")
-    finally:
-        db.close()
+            elif authenticated:
+                try:
+                    handle_track(screen, player, text, button=button)
+                except AccessError:
+                    authenticated = False
+            else:
+                screen.show("Сначала войдите в Яндекс Музыку.", LOGIN_MENU)
+        except Cancelled as cancelled:
+            if cancelled.command == "/close":
+                return
+            screen.show_notice("Вход отменён.", LOGIN_MENU)
+        except (MusicError, BrowserError) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, MusicError)
+                else "Не удалось открыть Яндекс Музыку."
+            )
+            markup = access_menu(exc) if isinstance(exc, AccessError) else LOGIN_MENU
+            screen.show_notice(reason, markup)
+        except TelegramError as exc:
+            screen.clear()
+            player.tracks.clear()
+            print(f"Не удалось обновить чат: {exc}")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Запускай проект командой `py -m src`.")

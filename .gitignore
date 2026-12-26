@@ -5,3 +5,6 @@ __pycache__/
 .env
 sessions/
 src/sessions/
+.mypy_cache/
+.ruff_cache/
+examples/users.sqlite3*
